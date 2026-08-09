@@ -58,6 +58,7 @@ criterion = { version = "0.8", features = ["html_reports"] }
 chrono = "0.4.45"
 flate2 = "1"
 tar = "0.4"
+fs4 = { version = "1.1", features = ["sync"] }
 
 [profile.release]
 lto = "thin"

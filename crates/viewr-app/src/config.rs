@@ -337,7 +337,7 @@ impl Default for RawCache {
             ram_gb: 4.5,
             disk_gb: 20.0,
             jpeg_quality: i16::from(CACHE_JPEG_QUALITY),
-            clear_on_exit: false,
+            clear_on_exit: true,
         }
     }
 }
@@ -851,6 +851,9 @@ disk_gb = 20.0
 # Cache JPEG quality from 80 to 100. Higher values retain smoother gradients
 # and more detail but use more RAM, disk space, and background CPU time.
 jpeg_quality = 97
+# Delete cached image develops on normal exit. Viewr also clears crash
+# leftovers on the next launch while this is enabled.
+clear_on_exit = true
 
 [binds]
 # Each action takes a list of binds: "Key" or "Mod+Key".
@@ -966,15 +969,18 @@ mod tests {
     }
 
     #[test]
-    fn clear_on_exit_round_trips_and_defaults_off() {
+    fn clear_on_exit_round_trips_and_defaults_on() {
         let default = Config::from_raw(RawConfig::default());
-        assert!(!default.clear_disk_cache_on_exit);
-        assert!(default.serialized().contains("clear_on_exit = false"));
+        assert!(default.clear_disk_cache_on_exit);
+        assert!(default.serialized().contains("clear_on_exit = true"));
 
-        let mut enabled = default;
-        enabled.clear_disk_cache_on_exit = true;
-        let reparsed: RawConfig = toml::from_str(&enabled.serialized()).unwrap();
-        assert!(Config::from_raw(reparsed).clear_disk_cache_on_exit);
+        let missing: RawConfig = toml::from_str("[cache]\ndisk_gb = 20.0").unwrap();
+        assert!(Config::from_raw(missing).clear_disk_cache_on_exit);
+
+        let mut disabled = default;
+        disabled.clear_disk_cache_on_exit = false;
+        let reparsed: RawConfig = toml::from_str(&disabled.serialized()).unwrap();
+        assert!(!Config::from_raw(reparsed).clear_disk_cache_on_exit);
     }
 
     #[test]
