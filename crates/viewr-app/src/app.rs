@@ -64,6 +64,10 @@ const FOREGROUND_EVENTS_PER_FRAME: usize = 256;
 const BACKGROUND_EVENTS_PER_FRAME: usize = 4_096;
 const RATING_DB_REFRESH_POLL: Duration = Duration::from_millis(50);
 const RATING_DB_REFRESH_MAX_POLL: Duration = Duration::from_secs(5);
+const DISK_SPACE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+const GIB: u64 = 1024 * 1024 * 1024;
+const LOW_DISK_MIN_BYTES: u64 = 5 * GIB;
+const LOW_DISK_MAX_BYTES: u64 = 20 * GIB;
 
 type RatingRefreshResult = std::result::Result<GroupedRatingLoad, String>;
 
@@ -76,6 +80,40 @@ fn ram_cache_budgets(total: u64) -> RamCacheBudgets {
     let browse = fifth + remainder.saturating_sub(3).min(1);
     let jpeg = developed - full - browse;
     RamCacheBudgets::new(thumbs, browse, full, jpeg)
+}
+
+fn low_disk_warning_threshold(total_bytes: u64) -> u64 {
+    (total_bytes / 20).clamp(LOW_DISK_MIN_BYTES, LOW_DISK_MAX_BYTES)
+}
+
+fn is_low_disk_space(available_bytes: u64, total_bytes: u64) -> bool {
+    available_bytes < low_disk_warning_threshold(total_bytes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiskSpaceWarning {
+    available_bytes: u64,
+    threshold_bytes: u64,
+}
+
+fn disk_space_warning(available_bytes: u64, total_bytes: u64) -> Option<DiskSpaceWarning> {
+    let threshold_bytes = low_disk_warning_threshold(total_bytes);
+    is_low_disk_space(available_bytes, total_bytes).then_some(DiskSpaceWarning {
+        available_bytes,
+        threshold_bytes,
+    })
+}
+
+/// Returns space for the volume that owns Viewr's cache directory. `Ok(None)`
+/// means this platform did not provide a cache location; transient I/O errors
+/// are kept distinct so they cannot erase an already-visible warning.
+fn cache_volume_disk_space() -> std::io::Result<Option<(u64, u64)>> {
+    let Some(cache_dir) = dirs::cache_dir() else {
+        return Ok(None);
+    };
+    let available_bytes = fs4::available_space(&cache_dir)?;
+    let total_bytes = fs4::total_space(&cache_dir)?;
+    Ok(Some((available_bytes, total_bytes)))
 }
 
 pub fn run(dir: &Path, select: Option<&Path>) -> Result<()> {
@@ -521,6 +559,8 @@ pub struct App {
     /// The loupe rect allocated by the last painted frame; with the retained
     /// zoom and logical size it reproduces the visible UV for view hints.
     last_loupe_rect: Option<egui::Rect>,
+    disk_space_warning: Option<DiskSpaceWarning>,
+    next_disk_space_check: Instant,
     status: Status,
     scroll_to_current: bool,
     starred_visible_positions: Vec<usize>,
@@ -552,6 +592,8 @@ impl App {
             nav_started: None,
             last_logical: None,
             last_loupe_rect: None,
+            disk_space_warning: None,
+            next_disk_space_check: Instant::now(),
             status: Status::Empty,
             scroll_to_current: true,
             starred_visible_positions: Vec::new(),
@@ -677,6 +719,28 @@ impl App {
             && let Err(e) = self.open_folder(&dir, None)
         {
             self.status = Status::Error(format!("open failed: {e}"));
+        }
+    }
+
+    fn refresh_disk_space_warning(&mut self) {
+        let now = Instant::now();
+        if now < self.next_disk_space_check {
+            return;
+        }
+        self.next_disk_space_check = now + DISK_SPACE_CHECK_INTERVAL;
+        self.ctx.request_repaint_after(DISK_SPACE_CHECK_INTERVAL);
+
+        match cache_volume_disk_space() {
+            Ok(Some((available_bytes, total_bytes))) => {
+                self.disk_space_warning = disk_space_warning(available_bytes, total_bytes);
+            }
+            Ok(None) => {
+                self.disk_space_warning = None;
+            }
+            Err(_) => {
+                // Retain a previous warning across a transient query error.
+                // The next scheduled check can update or clear it.
+            }
         }
     }
 
@@ -1688,6 +1752,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = self.ctx.clone();
+        self.refresh_disk_space_warning();
         self.updates.poll();
         if self.settings.open {
             self.updates.refresh_automatic_preference();
@@ -1820,6 +1885,24 @@ impl App {
                             .clicked()
                     {
                         self.updates.open_status();
+                    }
+                    if let Some(warning) = self.disk_space_warning {
+                        let exit_behavior = if self.config.clear_disk_cache_on_exit {
+                            "Viewr will clear cached image develops when it exits normally."
+                        } else {
+                            "Enable Clear on exit in Preferences to reclaim cached image develops."
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "⚠ Low disk: {:.1} GiB free",
+                                warning.available_bytes as f64 / GIB as f64,
+                            ))
+                            .color(egui::Color32::from_rgb(240, 180, 60)),
+                        )
+                        .on_hover_text(format!(
+                            "Viewr's cache volume is below the {:.1} GiB warning threshold. {exit_behavior}",
+                            warning.threshold_bytes as f64 / GIB as f64,
+                        ));
                     }
                     if self.config.show_performance
                         && let Some(s) = &self.session
@@ -2304,6 +2387,32 @@ mod tests {
         assert!(options.persist_window);
         assert_eq!(options.viewport.app_id.as_deref(), Some("viewr"));
         assert_eq!(options.viewport.inner_size, Some(vec2(1500.0, 950.0)));
+    }
+
+    #[test]
+    fn low_disk_threshold_scales_without_becoming_too_small_or_noisy() {
+        assert_eq!(low_disk_warning_threshold(64 * GIB), 5 * GIB);
+        assert_eq!(low_disk_warning_threshold(200 * GIB), 10 * GIB);
+        assert_eq!(low_disk_warning_threshold(1024 * GIB), 20 * GIB);
+    }
+
+    #[test]
+    fn low_disk_warning_uses_the_cache_volumes_available_space() {
+        assert!(is_low_disk_space(4 * GIB, 64 * GIB));
+        assert!(!is_low_disk_space(6 * GIB, 64 * GIB));
+        assert!(is_low_disk_space(9 * GIB, 200 * GIB));
+        assert!(!is_low_disk_space(11 * GIB, 200 * GIB));
+        assert!(is_low_disk_space(19 * GIB, 1024 * GIB));
+        assert!(!is_low_disk_space(21 * GIB, 1024 * GIB));
+
+        assert_eq!(
+            disk_space_warning(4 * GIB, 64 * GIB),
+            Some(DiskSpaceWarning {
+                available_bytes: 4 * GIB,
+                threshold_bytes: 5 * GIB,
+            })
+        );
+        assert_eq!(disk_space_warning(5 * GIB, 64 * GIB), None);
     }
 
     #[test]
