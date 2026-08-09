@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.0](https://github.com/hunterchen7/viewr/compare/v0.6.1...v0.7.0) (2026-08-09)
+
+
+### Features
+
+* add disk cache safety defaults ([57a7b3d](https://github.com/hunterchen7/viewr/commit/57a7b3db2aa1ffcaa61a846ccb654c59d6534a95))
+* clear disk cache by default and warn on low space ([8346085](https://github.com/hunterchen7/viewr/commit/83460850a498e1b5af62db0aab4f5253420e2452))
+
 ## [0.6.1](https://github.com/hunterchen7/viewr/compare/v0.6.0...v0.6.1) (2026-08-06)
 
 
